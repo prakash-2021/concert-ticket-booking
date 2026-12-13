@@ -11,6 +11,7 @@ export default defineConfig({
       PAYMENT_LATENCY_MS: '5',
       PAYMENT_FAILURE_RATE: '0',
       DB_POOL_SIZE: '20',
+      BOOKING_RATE_LIMIT_PER_MINUTE: '1000',
     },
   },
 });

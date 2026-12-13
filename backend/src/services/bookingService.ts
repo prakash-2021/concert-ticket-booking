@@ -1,6 +1,13 @@
+import { createHash } from 'node:crypto';
 import { config } from '../config.js';
 import { pool, withTransaction, type DbClient } from '../db/pool.js';
-import { NotFoundError, SoldOutError, ValidationError } from '../errors.js';
+import {
+  IdempotencyKeyReusedError,
+  NotFoundError,
+  PurchaseLimitError,
+  SoldOutError,
+  ValidationError,
+} from '../errors.js';
 import { paymentService } from './paymentService.js';
 
 export type BookingStatus = 'pending' | 'confirmed' | 'failed';
@@ -81,39 +88,52 @@ type Reservation =
   | { replayed: true; bookingId: string }
   | { replayed: false; bookingId: string; totalCents: number };
 
+type OrderItem = { tierCode: string; quantity: number };
+
 async function reserveTickets(
   userId: string,
   idempotencyKey: string,
-  items: { tierCode: string; quantity: number }[],
+  items: OrderItem[],
 ): Promise<Reservation> {
   return withTransaction(async (client) => {
+    // One booking at a time per user (other users are not affected). Without
+    // this, a user could send several orders at once and each would pass the
+    // per-user limit check before any of them had saved its tickets.
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [userId]);
+
     const prices = await loadPrices(client, items.map((item) => item.tierCode));
     const totalCents = items.reduce(
       (sum, item) => sum + item.quantity * prices.get(item.tierCode)!,
       0,
     );
+    const requestHash = hashOrder(items);
 
     // Guard 4: the same request sent twice (double click, retry) books once.
     // (user_id, idempotency_key) is unique. If two requests with the same key
     // race, the second INSERT waits for the first transaction, then sees the
     // conflict and returns the existing booking instead of making a new one.
     const inserted = await client.query<{ id: string }>(
-      `INSERT INTO bookings (user_id, idempotency_key, status, total_cents)
-       VALUES ($1, $2, 'pending', $3)
+      `INSERT INTO bookings (user_id, idempotency_key, status, total_cents, request_hash)
+       VALUES ($1, $2, 'pending', $3, $4)
        ON CONFLICT (user_id, idempotency_key) DO NOTHING
        RETURNING id`,
-      [userId, idempotencyKey, totalCents],
+      [userId, idempotencyKey, totalCents, requestHash],
     );
 
     if (inserted.rowCount === 0) {
-      const existing = await client.query<{ id: string }>(
-        'SELECT id FROM bookings WHERE user_id = $1 AND idempotency_key = $2',
+      const existing = await client.query<{ id: string; request_hash: string | null }>(
+        'SELECT id, request_hash FROM bookings WHERE user_id = $1 AND idempotency_key = $2',
         [userId, idempotencyKey],
       );
-      return { replayed: true, bookingId: existing.rows[0].id };
+      const original = existing.rows[0];
+      if (original.request_hash !== null && original.request_hash !== requestHash) {
+        throw new IdempotencyKeyReusedError();
+      }
+      return { replayed: true, bookingId: original.id };
     }
 
     const bookingId = inserted.rows[0].id;
+    await enforcePurchaseLimit(client, userId, items);
 
     for (const item of items) {
       await client.query(
@@ -126,6 +146,32 @@ async function reserveTickets(
 
     return { replayed: false, bookingId, totalCents };
   });
+}
+
+/** Counts tickets the user already bought or is checking out right now. */
+async function enforcePurchaseLimit(client: DbClient, userId: string, items: OrderItem[]) {
+  const { rows } = await client.query<{ tier_code: string; owned: number }>(
+    `SELECT k.tier_code, count(*)::int AS owned
+     FROM tickets k
+     JOIN bookings b ON b.id = k.booking_id
+     WHERE b.user_id = $1
+       AND k.tier_code = ANY($2)
+       AND (k.status = 'sold' OR (k.status = 'held' AND k.held_until >= now()))
+     GROUP BY k.tier_code`,
+    [userId, items.map((item) => item.tierCode)],
+  );
+  const owned = new Map(rows.map((row) => [row.tier_code, row.owned]));
+
+  for (const item of items) {
+    const alreadyOwned = owned.get(item.tierCode) ?? 0;
+    if (alreadyOwned + item.quantity > config.maxTicketsPerUserPerTier) {
+      throw new PurchaseLimitError(item.tierCode, config.maxTicketsPerUserPerTier, alreadyOwned);
+    }
+  }
+}
+
+function hashOrder(items: OrderItem[]): string {
+  return createHash('sha256').update(JSON.stringify(items)).digest('hex');
 }
 
 /**
@@ -226,6 +272,44 @@ async function failBooking(bookingId: string, reason: string): Promise<void> {
        WHERE booking_id = $1 AND status = 'held'`,
       [bookingId],
     );
+  });
+}
+
+/**
+ * Housekeeping for abandoned checkouts: bookings still pending after the hold
+ * time are marked failed and their held tickets released. Correctness does not
+ * depend on this (expired holds already count as available); it keeps booking
+ * history accurate. SKIP LOCKED leaves alone any booking being confirmed right
+ * now, and lets several API instances run this at the same time safely.
+ */
+export async function expireAbandonedBookings(): Promise<number> {
+  return withTransaction(async (client) => {
+    const expired = await client.query<{ id: string }>(
+      `UPDATE bookings
+       SET status = 'failed',
+           failure_reason = 'Reservation expired before payment completed.',
+           updated_at = now()
+       WHERE id IN (
+         SELECT id FROM bookings
+         WHERE status = 'pending' AND created_at < now() - make_interval(secs => $1)
+         ORDER BY created_at
+         LIMIT 500
+         FOR UPDATE SKIP LOCKED
+       )
+       RETURNING id`,
+      [config.holdTtlSeconds],
+    );
+
+    const ids = expired.rows.map((row) => row.id);
+    if (ids.length > 0) {
+      await client.query(
+        `UPDATE tickets
+         SET status = 'available', booking_id = NULL, held_until = NULL
+         WHERE booking_id = ANY($1) AND status = 'held'`,
+        [ids],
+      );
+    }
+    return ids.length;
   });
 }
 

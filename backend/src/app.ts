@@ -1,5 +1,6 @@
 import cors from 'cors';
 import express, { type ErrorRequestHandler } from 'express';
+import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
 import { config } from './config.js';
 import { pool } from './db/pool.js';
 import { AppError } from './errors.js';
@@ -23,6 +24,26 @@ const handleErrors: ErrorRequestHandler = (error, _req, res, _next) => {
   res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Something went wrong.' } });
 };
 
+// In memory, so each API instance counts on its own. With several instances
+// this would use a shared store such as Redis.
+function createBookingRateLimiter() {
+  return rateLimit({
+    windowMs: 60_000,
+    limit: config.bookingRateLimitPerMinute,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    keyGenerator: (req) => req.header('x-user-id') || ipKeyGenerator(req.ip ?? ''),
+    handler: (_req, res) => {
+      res.status(429).json({
+        error: {
+          code: 'RATE_LIMITED',
+          message: 'Too many booking attempts. Please wait a minute and try again.',
+        },
+      });
+    },
+  });
+}
+
 export function createApp() {
   const app = express();
 
@@ -34,6 +55,7 @@ export function createApp() {
     res.json({ status: 'ok' });
   });
 
+  app.post('/api/bookings', createBookingRateLimiter());
   app.use('/api/tiers', tiersRouter);
   app.use('/api/bookings', bookingsRouter);
 

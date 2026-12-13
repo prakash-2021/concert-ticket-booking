@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
+import { config } from '../src/config.js';
 import { pool } from '../src/db/pool.js';
 import { resetDatabase } from '../src/db/setup.js';
+import { expireAbandonedBookings } from '../src/services/bookingService.js';
 
 const app = createApp();
 
@@ -216,5 +218,105 @@ describe('available tickets', () => {
 
   it('returns 404 for an unknown tier', async () => {
     await request(app).get('/api/tiers/BALCONY/tickets').expect(404);
+  });
+});
+
+describe('idempotency key reuse', () => {
+  it('rejects the same key with a different order', async () => {
+    const key = randomUUID();
+    await book([{ tierCode: 'VIP', quantity: 1 }], { userId: 'alice', idempotencyKey: key }).expect(201);
+
+    const reused = await book([{ tierCode: 'VIP', quantity: 5 }], { userId: 'alice', idempotencyKey: key });
+    expect(reused.status).toBe(422);
+    expect(reused.body.error.code).toBe('IDEMPOTENCY_KEY_REUSED');
+    expect((await availability()).VIP).toBe(19);
+  });
+});
+
+describe('per-user purchase limit', () => {
+  it('counts tickets across all of a user\'s orders', async () => {
+    await book([{ tierCode: 'VIP', quantity: 8 }], { userId: 'alice' }).expect(201);
+
+    const tooMany = await book([{ tierCode: 'VIP', quantity: 3 }], { userId: 'alice' });
+    expect(tooMany.status).toBe(409);
+    expect(tooMany.body.error.code).toBe('PURCHASE_LIMIT');
+
+    await book([{ tierCode: 'VIP', quantity: 2 }], { userId: 'alice' }).expect(201);
+    await book([{ tierCode: 'VIP', quantity: 3 }], { userId: 'bob' }).expect(201);
+  });
+
+  it('holds when one user sends several orders at the same moment', async () => {
+    const responses = await Promise.all(
+      Array.from({ length: 5 }, () => book([{ tierCode: 'VIP', quantity: 3 }], { userId: 'alice' })),
+    );
+
+    const confirmed = responses.filter((res) => res.body.booking?.status === 'confirmed');
+    const limited = responses.filter((res) => res.body.error?.code === 'PURCHASE_LIMIT');
+    expect(confirmed).toHaveLength(3);
+    expect(limited).toHaveLength(2);
+    expect((await availability()).VIP).toBe(20 - 9);
+  });
+
+  it('does not count failed bookings', async () => {
+    await book([{ tierCode: 'VIP', quantity: 10 }], { userId: 'alice', simulatePaymentFailure: true }).expect(201);
+    const retry = await book([{ tierCode: 'VIP', quantity: 10 }], { userId: 'alice' }).expect(201);
+    expect(retry.body.booking.status).toBe('confirmed');
+  });
+});
+
+describe('abandoned checkouts', () => {
+  async function pendingBooking(userId: string, ageSeconds: number, tickets: number) {
+    const booking = await pool.query<{ id: string }>(
+      `INSERT INTO bookings (user_id, idempotency_key, status, total_cents, created_at)
+       VALUES ($1, $2, 'pending', 0, now() - make_interval(secs => $3)) RETURNING id`,
+      [userId, randomUUID(), ageSeconds],
+    );
+    await pool.query(
+      `UPDATE tickets
+       SET status = 'held', booking_id = $1, held_until = now() + make_interval(secs => $3)
+       WHERE id IN (SELECT id FROM tickets WHERE status = 'available' AND tier_code = 'VIP' ORDER BY id LIMIT $2)`,
+      [booking.rows[0].id, tickets, config.holdTtlSeconds - ageSeconds],
+    );
+    return booking.rows[0].id;
+  }
+
+  async function statusOf(bookingId: string) {
+    const { rows } = await pool.query('SELECT status FROM bookings WHERE id = $1', [bookingId]);
+    return rows[0].status;
+  }
+
+  it('marks old pending bookings as failed and releases their tickets', async () => {
+    const abandoned = await pendingBooking('gone', config.holdTtlSeconds + 60, 4);
+    const inProgress = await pendingBooking('paying', 5, 2);
+
+    expect(await expireAbandonedBookings()).toBe(1);
+
+    expect(await statusOf(abandoned)).toBe('failed');
+    expect(await statusOf(inProgress)).toBe('pending');
+    const { rows } = await pool.query(`SELECT count(*)::int AS n FROM tickets WHERE status = 'available' AND tier_code = 'VIP'`);
+    expect(rows[0].n).toBe(18);
+  });
+});
+
+describe('rate limiting', () => {
+  it('limits booking attempts per user', async () => {
+    const original = config.bookingRateLimitPerMinute;
+    config.bookingRateLimitPerMinute = 3;
+    const limitedApp = createApp();
+    config.bookingRateLimitPerMinute = original;
+
+    const attempt = (userId: string) =>
+      request(limitedApp)
+        .post('/api/bookings')
+        .set('X-User-Id', userId)
+        .set('Idempotency-Key', randomUUID())
+        .send({ items: [{ tierCode: 'GA', quantity: 1 }] });
+
+    for (let i = 0; i < 3; i++) await attempt('eager').expect(201);
+    const blocked = await attempt('eager');
+    expect(blocked.status).toBe(429);
+    expect(blocked.body.error.code).toBe('RATE_LIMITED');
+
+    await attempt('someone-else').expect(201);
   });
 });

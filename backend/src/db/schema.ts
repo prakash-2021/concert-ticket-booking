@@ -15,12 +15,17 @@ CREATE TABLE IF NOT EXISTS bookings (
   total_cents      INTEGER     NOT NULL,
   failure_reason   TEXT,
   payment_ref      TEXT,
+  request_hash     TEXT,
   created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
   UNIQUE (user_id, idempotency_key)
 );
 
+-- For databases created before request_hash existed.
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS request_hash TEXT;
+
 CREATE INDEX IF NOT EXISTS bookings_user_idx ON bookings (user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS bookings_pending_idx ON bookings (created_at) WHERE status = 'pending';
 
 CREATE TABLE IF NOT EXISTS booking_items (
   booking_id        UUID    NOT NULL REFERENCES bookings (id) ON DELETE CASCADE,
