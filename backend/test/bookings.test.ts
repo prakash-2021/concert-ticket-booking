@@ -191,3 +191,30 @@ describe('concurrency', () => {
     expect(left.GA).toBeGreaterThanOrEqual(0);
   });
 });
+
+describe('available tickets', () => {
+  it('lists the individual tickets that are still for sale', async () => {
+    const before = await request(app).get('/api/tiers/VIP/tickets').expect(200);
+    expect(before.body.total).toBe(20);
+    expect(before.body.tickets).toHaveLength(20);
+
+    const booked = await book([{ tierCode: 'VIP', quantity: 3 }]).expect(201);
+    const after = await request(app).get('/api/tiers/VIP/tickets').expect(200);
+
+    expect(after.body.total).toBe(17);
+    const labels = after.body.tickets.map((t: { label: string }) => t.label);
+    for (const sold of booked.body.booking.tickets) {
+      expect(labels).not.toContain(sold);
+    }
+  });
+
+  it('pages through tickets', async () => {
+    const page = await request(app).get('/api/tiers/GA/tickets?limit=10&offset=45').expect(200);
+    expect(page.body.total).toBe(50);
+    expect(page.body.tickets).toHaveLength(5);
+  });
+
+  it('returns 404 for an unknown tier', async () => {
+    await request(app).get('/api/tiers/BALCONY/tickets').expect(404);
+  });
+});
