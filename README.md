@@ -33,7 +33,7 @@ Users can see how many tickets are left in each tier, open a tier to see the ind
 | 99.99% availability, 1M DAU / 50k concurrent, p95 < 500 ms | Discussed in [Scaling, availability and performance](#scaling-availability-and-performance) |
 | Demonstrate, discuss and comment the concurrency handling | Demo script [race-demo.ts](backend/scripts/race-demo.ts), the README section below, and comments marked "Guard 1–4" in [bookingService.ts](backend/src/services/bookingService.ts) and [schema.ts](backend/src/db/schema.ts) |
 | Trade-offs and decisions | [Trade-offs and decisions](#trade-offs-and-decisions) |
-| Tests (bonus) | 13 backend integration tests on real Postgres, 11 frontend tests |
+| Tests (bonus) | 19 backend integration tests on real Postgres, 11 frontend tests |
 
 ---
 
@@ -86,6 +86,9 @@ All backend settings are environment variables with working defaults (see [backe
 | `HOLD_TTL_SECONDS`     | `300`                                                    | How long a reservation is held during checkout  |
 | `PAYMENT_LATENCY_MS`   | `150`                                                    | Simulated payment provider latency              |
 | `PAYMENT_FAILURE_RATE` | `0`                                                      | Fraction of payments to decline at random (0–1) |
+| `MAX_TICKETS_PER_USER_PER_TIER` | `10`                                            | Most tickets one user can own in a tier, across all orders |
+| `BOOKING_RATE_LIMIT_PER_MINUTE` | `30`                                            | Booking attempts allowed per user per minute    |
+| `EXPIRY_SWEEP_SECONDS` | `60`                                                     | How often abandoned checkouts are cleaned up    |
 
 ### Tests
 
@@ -116,6 +119,10 @@ What is covered:
 - Expired holds can be bought by someone else.
 - Request validation.
 - Listing individual available tickets, with paging, and that sold tickets disappear from the list.
+- Reusing an idempotency key for a different order is rejected.
+- The per-user limit counts all of a user's orders, holds when one user sends 5 orders at the same moment, and ignores failed bookings.
+- Abandoned checkouts are expired and their tickets released, while checkouts still in progress are left alone.
+- Rate limiting blocks a user after too many attempts without affecting other users.
 
 Frontend tests cover the cart total, lowering a cart quantity when fewer tickets are left, the quantity buttons and their limits, a full checkout, and that a retry after a network error reuses the same idempotency key (while a new attempt after a definite answer uses a new one).
 
@@ -149,6 +156,9 @@ Responses:
 - `201` with `{ booking }`. Check `booking.status`: `confirmed`, or `failed` with a `failureReason` (for example, payment declined).
 - `200` with the original booking if the idempotency key was already used.
 - `409 SOLD_OUT` if a tier does not have enough tickets. Nothing is booked.
+- `409 PURCHASE_LIMIT` if the user would own more than 10 tickets in a tier across all their orders.
+- `422 IDEMPOTENCY_KEY_REUSED` if the key was already used for a different order.
+- `429 RATE_LIMITED` after too many booking attempts in a minute.
 - `400 VALIDATION_ERROR` for bad input (unknown tier, quantity outside 1–10 per tier, missing headers).
 
 Prices are stored and sent as integer cents, so there are no floating-point rounding errors. The UI formats them as USD.
@@ -242,7 +252,7 @@ Buyer B: lock + take a free ticket  -> VIP-001 is locked, skip it -> VIP-002
 
 **Guard 3: the data itself cannot hold a double-booking.** Each ticket is a row with exactly one `booking_id` column, so "two owners of one ticket" cannot be stored. A `CHECK` constraint keeps `status`, `booking_id` and `held_until` consistent (for example, a sold ticket must have an owner).
 
-**Guard 4: idempotency key.** Each booking request carries an `Idempotency-Key` header, and `(user_id, idempotency_key)` is unique in the database. If the same request arrives twice at the same moment, Postgres makes the second insert wait for the first one, then returns the existing booking. The frontend creates one key per checkout and reuses it when retrying after a network error.
+**Guard 4: idempotency key.** Each booking request carries an `Idempotency-Key` header, and `(user_id, idempotency_key)` is unique in the database. If the same request arrives twice at the same moment, Postgres makes the second insert wait for the first one, then returns the existing booking. A hash of the order is stored with the key, so reusing a key for a *different* order is rejected with `422` instead of quietly returning the old booking. The frontend creates one key per checkout and reuses it when retrying after a network error.
 
 ### Why payment happens outside the lock
 
@@ -252,7 +262,7 @@ Booking runs in three short steps:
 2. **Charge**: call the payment provider, with no transaction open.
 3. **Settle** (one transaction): mark the tickets `sold` and the booking `confirmed`, or release the tickets if payment failed.
 
-Holding a lock while waiting for a payment provider would make every other buyer wait too. With this split, locks are held for a few milliseconds. If the server crashes between steps, the hold simply expires and the tickets go back on sale. No cleanup job is needed.
+Holding a lock while waiting for a payment provider would make every other buyer wait too. With this split, locks are held for a few milliseconds. If the server crashes between steps, the hold simply expires and the tickets go back on sale. Correctness never depends on a cleanup job; a small background job only tidies up (see below).
 
 ### Where it is tested
 
@@ -265,6 +275,14 @@ Holding a lock while waiting for a payment provider would make every other buyer
 
 ---
 
+## Limits and housekeeping
+
+- **Per-user limit.** One person can own at most 10 tickets per tier, counted across all their orders (bought or currently in checkout). To make this hold when someone sends several orders at once, each booking transaction first takes a lock for that user (`pg_advisory_xact_lock`). Bookings by the same user run one after another; bookings by different users are not affected.
+- **Rate limiting.** `POST /api/bookings` allows 30 attempts per user per minute and returns `429` after that. The counter is kept in memory, which is fine for one instance; with several instances it would move to a shared store such as Redis.
+- **Abandoned checkouts.** Every minute, a background job marks bookings that are still `pending` after the hold time as `failed` and releases their held tickets. It uses `SKIP LOCKED`, so it never touches a booking that is being confirmed at that moment, and several API instances can run it at the same time safely.
+
+---
+
 ## Trade-offs and decisions
 
 | Decision | Why | Cost |
@@ -272,11 +290,12 @@ Holding a lock while waiting for a payment provider would make every other buyer
 | Postgres row locks as the source of truth | Correctness comes from the database, not from application code or a distributed lock that could be wrong | One write primary per inventory partition (see scaling) |
 | One row per ticket + `SKIP LOCKED` | No single hot row; buyers do not queue; ready for assigned seats | More rows than a counter; availability is a `COUNT` (cheap with the index, and cacheable) |
 | Hold, then charge, then settle | No locks held during slow external calls; crash-safe because holds expire | Two transactions instead of one; one extra edge case (expired hold) to handle |
-| Expired holds counted as available in queries | No sweeper job needed for correctness | Abandoned bookings stay `pending` in the table. A periodic job should mark them `expired` for tidy reporting |
+| Expired holds counted as available in queries | Tickets go back on sale the moment a hold expires, without waiting for any job | A background job is still needed to mark abandoned bookings as failed, so history is accurate (it runs every minute) |
 | `SKIP LOCKED` may report "sold out" early | Throughput under contention | If the last 3 tickets are held by a checkout that later fails, a buyer can be told "sold out" a moment too early. They can retry and succeed. I think this is better than making buyers wait on locks |
 | Simulated payment inside the request | Keeps the demo simple, and the user gets one clear answer | With a real provider I would return `pending` right away and confirm through a webhook (see below) |
-| Idempotency key scoped per user | Keys from different users cannot collide | A retry with the same key but a different body returns the original booking. A stricter API would store a hash of the request and reject a mismatch with `422` |
-| Max 10 tickets per tier per order | Limits bots and scalpers in a simple way | A real system would also limit per user per event |
+| Idempotency key scoped per user, with a hash of the order | Keys from different users cannot collide; reusing a key for a different order is caught (`422`) | The test-only `simulatePaymentFailure` flag is not part of the hash |
+| Max 10 tickets per tier per user, enforced with a per-user advisory lock | The limit cannot be beaten by sending orders in parallel | Orders from the same user run one at a time (a few milliseconds each). Since users are mocked, a determined scalper could create many user ids; real accounts and payment-card checks would close that gap |
+| In-memory rate limiter | No extra infrastructure for a single instance | Each instance counts separately; use Redis when scaling out |
 | Integration tests on real Postgres | They prove the locking actually works | Tests need a running database |
 | Migrations as idempotent SQL run at startup | Simple for a take-home | Production would use a migration tool (e.g. node-pg-migrate) run once per deploy |
 
@@ -337,9 +356,8 @@ That allows about 52 minutes of downtime per year, so no single machine, availab
 
 ## What I would do next
 
-- Return `pending` and confirm the payment via a webhook, plus a job to mark expired `pending` bookings.
-- Store a hash of the request with each idempotency key and reject reuse with a different body.
-- Per-user purchase limits per event, and rate limiting.
+- Return `pending` right away and confirm the payment through the provider's webhook.
+- Move the rate limiter to a shared store (Redis) once there is more than one API instance.
 - Push availability updates to the UI instead of polling.
 - Support multiple events (`event_id` on tiers) and assigned seating, which the ticket-row model already allows.
 - A load test (k6) for the booking endpoint to measure p95 under realistic traffic.
