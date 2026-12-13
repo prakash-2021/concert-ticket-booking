@@ -30,8 +30,9 @@ CREATE TABLE IF NOT EXISTS booking_items (
   PRIMARY KEY (booking_id, tier_code)
 );
 
--- One row per physical ticket. A ticket can only ever point at one booking,
--- which is what makes double-booking impossible at the storage level.
+-- Guard 3 against double-booking: one row per physical ticket, and a row can
+-- point at only one booking. "Two owners of one ticket" cannot be stored.
+-- The CHECK below keeps status, booking_id and held_until consistent.
 CREATE TABLE IF NOT EXISTS tickets (
   id          BIGSERIAL PRIMARY KEY,
   tier_code   TEXT        NOT NULL REFERENCES ticket_tiers (code),

@@ -93,9 +93,10 @@ async function reserveTickets(
       0,
     );
 
-    // The unique (user_id, idempotency_key) constraint makes retries safe. If two
-    // requests with the same key race, the second INSERT waits for the first
-    // transaction to finish and then hits the conflict, so only one booking exists.
+    // Guard 4: the same request sent twice (double click, retry) books once.
+    // (user_id, idempotency_key) is unique. If two requests with the same key
+    // race, the second INSERT waits for the first transaction, then sees the
+    // conflict and returns the existing booking instead of making a new one.
     const inserted = await client.query<{ id: string }>(
       `INSERT INTO bookings (user_id, idempotency_key, status, total_cents)
        VALUES ($1, $2, 'pending', $3)
@@ -128,15 +129,15 @@ async function reserveTickets(
 }
 
 /**
- * This is where double-booking is prevented.
+ * Guard 1 against double-booking: claim tickets under a row lock.
  *
- * `FOR UPDATE` row-locks the tickets we pick, so no other transaction can claim
- * them until we commit or roll back. `SKIP LOCKED` makes concurrent buyers step
- * over rows someone else is already claiming instead of queueing behind them,
- * so each buyer ends up with a disjoint set of tickets and nobody blocks.
+ * Two buyers running this at the same moment can never get the same ticket:
+ * - `FOR UPDATE` locks each ticket we pick until our transaction ends.
+ * - `SKIP LOCKED` makes the other buyer skip those locked tickets and take the
+ *   next free ones, instead of waiting for us. Nobody blocks, nobody collides.
  *
- * If we cannot get enough tickets we throw, which rolls back the whole
- * transaction - a booking is all-or-nothing across every tier in the order.
+ * If there are not enough free tickets we throw, which rolls back the whole
+ * order. A booking is all-or-nothing across every tier in it.
  */
 async function holdTickets(
   client: DbClient,
@@ -165,7 +166,14 @@ async function holdTickets(
   }
 }
 
-/** Returns false if some of our held tickets expired and were taken by someone else. */
+/**
+ * Guard 2: only the buyer who still holds the tickets can buy them.
+ *
+ * A hold can expire during a slow payment, and another buyer may then claim
+ * those tickets. So we only sell tickets that still carry our booking_id, and
+ * only if we still have all of them. Returns false otherwise (the caller
+ * refunds the payment).
+ */
 async function confirmBooking(bookingId: string, paymentRef: string): Promise<boolean> {
   return withTransaction(async (client) => {
     const booking = await client.query<{ expected: number }>(
@@ -177,8 +185,6 @@ async function confirmBooking(bookingId: string, paymentRef: string): Promise<bo
     );
     if (booking.rowCount === 0) return false;
 
-    // Locks our held tickets. A ticket whose hold expired and was re-held by
-    // another booking no longer has our booking_id, so it is not counted here.
     const sold = await client.query(
       `UPDATE tickets
        SET status = 'sold', held_until = NULL

@@ -25,13 +25,13 @@ Users can see how many tickets are left in each tier, open a tier to see the ind
 | UI to view all available tickets (required) | "View tickets" on each tier card lists the individual tickets still for sale ([AvailableTickets.tsx](frontend/src/components/AvailableTickets.tsx)) |
 | Quantities per tier (optional) | Each tier card shows "N of M left" with a bar, refreshed every 5 seconds |
 | UI and API to book 1+ tickets per tier | Quantity buttons + order summary in the UI; `POST /api/bookings` accepts several tiers in one order |
-| No double-booking | Row locks with `FOR UPDATE SKIP LOCKED`, one row per ticket, idempotency keys. See [How double-booking is prevented](#how-double-booking-is-prevented) and the concurrency tests |
+| No double-booking | Four guards: row locks (`FOR UPDATE SKIP LOCKED`), owner check on payment, one row per ticket, idempotency keys. See [How double-booking is prevented](#how-double-booking-is-prevented), the race demo (`npm run demo:race`) and the concurrency tests |
 | Global users, USD only | All prices formatted as USD; concert time shown in venue time and the buyer's local time |
 | Transactional store | PostgreSQL |
 | Simulated payments | [paymentService.ts](backend/src/services/paymentService.ts), with a "Simulate a declined payment" checkbox in the UI |
 | No auth, mocked users | `X-User-Id` header; the UI makes up a user and can switch users |
 | 99.99% availability, 1M DAU / 50k concurrent, p95 < 500 ms | Discussed in [Scaling, availability and performance](#scaling-availability-and-performance) |
-| Concurrency explained in README and code comments | This README plus comments in [bookingService.ts](backend/src/services/bookingService.ts) |
+| Demonstrate, discuss and comment the concurrency handling | Demo script [race-demo.ts](backend/scripts/race-demo.ts), the README section below, and comments marked "Guard 1–4" in [bookingService.ts](backend/src/services/bookingService.ts) and [schema.ts](backend/src/db/schema.ts) |
 | Trade-offs and decisions | [Trade-offs and decisions](#trade-offs-and-decisions) |
 | Tests (bonus) | 13 backend integration tests on real Postgres, 11 frontend tests |
 
@@ -157,53 +157,111 @@ Prices are stored and sent as integer cents, so there are no floating-point roun
 
 ## How double-booking is prevented
 
-This is the core of the design. The relevant code is in [backend/src/services/bookingService.ts](backend/src/services/bookingService.ts).
+### The problem
 
-### Every ticket is a row
+The obvious way to book a ticket is "find a free ticket, then mark it as mine". Between those two steps, another buyer can find the same free ticket:
 
-There is one row per physical ticket in `tickets`, with a `status` (`available`, `held`, `sold`) and a `booking_id`. A row can only point to one booking, so "two people own the same ticket" cannot be represented in the data. A `CHECK` constraint also makes sure `status`, `booking_id` and `held_until` always agree with each other.
+```
+Buyer A: SELECT a free ticket   -> VIP-001
+Buyer B: SELECT a free ticket   -> VIP-001   (A has not saved yet)
+Buyer A: mark VIP-001 as sold   -> "You got VIP-001!"
+Buyer B: mark VIP-001 as sold   -> "You got VIP-001!"   <- double-booked
+```
 
-### Claiming tickets uses `FOR UPDATE SKIP LOCKED`
+### See it happen, then see it fixed
+
+`npm run demo:race` (in `backend/`) runs the same race twice: 50 buyers try to buy 10 VIP tickets at the same moment. The first run uses the naive approach above, the second uses this app's real booking code. Real output:
+
+```
+1) Without locking (read, then write)
+  Buyers told "you got a ticket":        50
+  Different tickets handed out:          1
+  Buyers sharing a ticket with someone:  49
+  ✗ DOUBLE-BOOKED
+
+2) With row locks (this app)
+  Confirmed bookings:                    10
+  Told "sold out":                       40
+  Different tickets handed out:          10
+  Tickets marked sold in the database:   10
+  Buyers sharing a ticket with someone:  0
+  ✓ no double-booking
+
+3) Same request sent 10 times at once (double click, retries)
+  Requests:                              10
+  Bookings created:                      1
+  Tickets sold:                          2
+  ✓ booked once
+```
+
+The numbers in run 1 change a little from run to run, because they depend on timing. Run 2 is always exactly 10 confirmed and 40 sold out.
+
+The demo wipes the database it runs on, so it uses the test database by default:
+
+```bash
+docker compose up -d db
+cd backend && npm run demo:race
+```
+
+### The four guards
+
+| # | Guard | Stops | Code |
+| - | ----- | ----- | ---- |
+| 1 | Row lock when claiming tickets | Two buyers taking the same ticket | `holdTickets` in [bookingService.ts](backend/src/services/bookingService.ts) |
+| 2 | Only the current holder can buy | Selling a ticket whose hold expired and was taken by someone else | `confirmBooking` in [bookingService.ts](backend/src/services/bookingService.ts) |
+| 3 | One row per ticket, one owner per row | Bad data, even if application code has a bug | `tickets` table in [schema.ts](backend/src/db/schema.ts) |
+| 4 | Idempotency key | The same request booking twice (double click, retry) | `reserveTickets` in [bookingService.ts](backend/src/services/bookingService.ts) |
+
+**Guard 1: claim tickets under a row lock.** Finding and taking tickets is a single statement:
 
 ```sql
 UPDATE tickets
 SET status = 'held', booking_id = $1, held_until = now() + interval '5 minutes'
 WHERE id IN (
   SELECT id FROM tickets
-  WHERE tier_code = $2
-    AND (status = 'available' OR (status = 'held' AND held_until < now()))
+  WHERE tier_code = $2 AND status = 'available'   -- (or an expired hold)
   ORDER BY id
   LIMIT $3
   FOR UPDATE SKIP LOCKED
 )
 ```
 
-- `FOR UPDATE` puts a row lock on each chosen ticket until the transaction ends. No other transaction can claim those rows in the meantime.
-- `SKIP LOCKED` makes concurrent buyers skip rows that someone else is locking, instead of waiting for them. Each buyer gets a different set of tickets, and buyers do not queue up behind each other. That matters a lot when thousands of people hit "buy" when a sale opens.
-- If fewer rows come back than requested, the transaction rolls back. Orders are all-or-nothing across tiers.
-- Tiers are always locked in the same (sorted) order, so two multi-tier orders cannot deadlock each other.
+- `FOR UPDATE` locks the chosen tickets until the transaction ends, so nobody else can take them.
+- `SKIP LOCKED` makes the other buyers skip the locked tickets and take the next free ones, instead of waiting. When thousands of people click "buy" at once, nobody queues and nobody collides.
+- If fewer tickets come back than were ordered, the whole transaction rolls back. An order is all-or-nothing, even across tiers.
+- Tiers are always locked in the same order, so two orders can never deadlock.
 
-I chose one row per ticket over a counter (`UPDATE tiers SET available = available - n WHERE available >= n`). A counter is also correct and is cheaper, but every buyer in a tier then fights over the same single row, which turns into a queue at high traffic. Ticket rows also map directly to real seats if the venue has assigned seating later.
+The same race again, with the lock:
 
-### Payment happens outside the lock
+```
+Buyer A: lock + take a free ticket  -> VIP-001
+Buyer B: lock + take a free ticket  -> VIP-001 is locked, skip it -> VIP-002
+```
 
-Booking is three short steps instead of one long transaction:
+**Guard 2: only the current holder can buy.** A hold lasts 5 minutes. If payment takes longer, the hold expires and another buyer may claim those tickets. When payment succeeds, we mark as sold only the tickets that still carry our `booking_id`, and only if we still have all of them. Otherwise the booking fails and the payment is refunded.
 
-1. **Reserve** (transaction): create a `pending` booking and move tickets to `held`, with an expiry time.
-2. **Charge**: call the payment provider. No database transaction or lock is open during this call.
-3. **Settle** (transaction): on success, move our `held` tickets to `sold` and the booking to `confirmed`. On failure, release the tickets and mark the booking `failed`.
+**Guard 3: the data itself cannot hold a double-booking.** Each ticket is a row with exactly one `booking_id` column, so "two owners of one ticket" cannot be stored. A `CHECK` constraint keeps `status`, `booking_id` and `held_until` consistent (for example, a sold ticket must have an owner).
 
-Keeping a transaction open across a network call to a payment provider would hold row locks and a database connection for hundreds of milliseconds or more. Under load, that drains the connection pool and blocks everyone.
+**Guard 4: idempotency key.** Each booking request carries an `Idempotency-Key` header, and `(user_id, idempotency_key)` is unique in the database. If the same request arrives twice at the same moment, Postgres makes the second insert wait for the first one, then returns the existing booking. The frontend creates one key per checkout and reuses it when retrying after a network error.
 
-Holds expire on their own. If the API crashes between steps 1 and 3, nobody has to clean up: once `held_until` passes, those tickets count as available again and can be claimed by the query above. No background job is needed for correctness.
+### Why payment happens outside the lock
 
-There is one edge case: the payment succeeds, but the hold expired and someone else took the tickets in the meantime. Step 3 checks this. It only marks tickets as sold if they still belong to this booking, and the count must match what was ordered. If it does not match, the booking fails and the payment is refunded. A buyer can never end up with a charge and no tickets, or with fewer tickets than they paid for.
+Booking runs in three short steps:
 
-### Idempotency
+1. **Reserve** (one transaction): lock and hold the tickets, create a `pending` booking.
+2. **Charge**: call the payment provider, with no transaction open.
+3. **Settle** (one transaction): mark the tickets `sold` and the booking `confirmed`, or release the tickets if payment failed.
 
-`POST /api/bookings` requires an `Idempotency-Key`, and `bookings` has a `UNIQUE (user_id, idempotency_key)` constraint. The insert uses `ON CONFLICT DO NOTHING`. If two requests with the same key arrive at the same moment, Postgres makes the second insert wait for the first transaction. The second one then sees the conflict and returns the existing booking. So a double click, a client retry or a retry by a load balancer can never create a second booking or charge the user twice.
+Holding a lock while waiting for a payment provider would make every other buyer wait too. With this split, locks are held for a few milliseconds. If the server crashes between steps, the hold simply expires and the tickets go back on sale. No cleanup job is needed.
 
-The frontend creates one key per checkout attempt and reuses it if the request fails on the network. It makes a new key only after the server has given a definite answer, or when the cart changes.
+### Where it is tested
+
+[backend/test/bookings.test.ts](backend/test/bookings.test.ts) runs these races against a real Postgres:
+
+- 100 buyers for the last 20 tickets: exactly 20 succeed, and every sold ticket is unique.
+- 60 concurrent orders across two tiers: every ticket ends up with exactly one booking.
+- The same request sent 10 times at once: one booking.
+- Expired holds can be bought by someone else.
 
 ---
 
@@ -295,6 +353,7 @@ backend/
     services/      booking logic (locking, holds, settle), availability, mock payments
     routes/        HTTP layer and request validation
   test/            integration tests, including concurrency
+  scripts/         race-demo.ts: shows double-booking without locks, and none with them
 frontend/
   src/
     components/    tier cards, order summary, booking result, booking history
