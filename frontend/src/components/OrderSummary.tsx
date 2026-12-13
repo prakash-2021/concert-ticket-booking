@@ -1,6 +1,7 @@
 import { cartTotalCents } from '../cart';
 import { formatPrice } from '../format';
 import type { Cart, Tier } from '../types';
+import { MAX_PER_TIER } from './TierCard';
 
 interface Props {
   tiers: Tier[];
@@ -55,6 +56,8 @@ export function OrderSummary({
         <span>Total</span>
         <strong>{formatPrice(totalCents)}</strong>
       </div>
+
+      <p className="summary__limit">Limit {MAX_PER_TIER} tickets per tier per person.</p>
 
       <label className="checkbox">
         <input
