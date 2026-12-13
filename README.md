@@ -12,7 +12,28 @@ An end-to-end ticket booking app for a single concert with three tiers:
 - **Backend:** Node.js + TypeScript (Express 5)
 - **Database:** PostgreSQL 16
 
-Users can see live availability per tier, book one or more tickets across tiers in a single order, simulate a declined payment, and see their booking history. Users are mocked: the browser makes up a user id and sends it as a header. A "Switch user" button lets you act as a second buyer.
+Users can see how many tickets are left in each tier, open a tier to see the individual tickets still for sale, book one or more tickets across tiers in a single order, simulate a declined payment, and see their booking history. The concert time is shown both in venue time and in the buyer's own timezone. Users are mocked: the browser makes up a user id and sends it as a header. A "Switch user" button lets you act as a second buyer.
+
+---
+
+## Requirements checklist
+
+| Requirement | Where it is met |
+| --- | --- |
+| React + TypeScript frontend, Node.js + TypeScript backend | [frontend/](frontend/), [backend/](backend/) |
+| Tiers VIP $100, Front Row $50, GA $10 | Seeded in [backend/src/db/schema.ts](backend/src/db/schema.ts); prices stored in cents |
+| UI to view all available tickets (required) | "View tickets" on each tier card lists the individual tickets still for sale ([AvailableTickets.tsx](frontend/src/components/AvailableTickets.tsx)) |
+| Quantities per tier (optional) | Each tier card shows "N of M left" with a bar, refreshed every 5 seconds |
+| UI and API to book 1+ tickets per tier | Quantity buttons + order summary in the UI; `POST /api/bookings` accepts several tiers in one order |
+| No double-booking | Row locks with `FOR UPDATE SKIP LOCKED`, one row per ticket, idempotency keys. See [How double-booking is prevented](#how-double-booking-is-prevented) and the concurrency tests |
+| Global users, USD only | All prices formatted as USD; concert time shown in venue time and the buyer's local time |
+| Transactional store | PostgreSQL |
+| Simulated payments | [paymentService.ts](backend/src/services/paymentService.ts), with a "Simulate a declined payment" checkbox in the UI |
+| No auth, mocked users | `X-User-Id` header; the UI makes up a user and can switch users |
+| 99.99% availability, 1M DAU / 50k concurrent, p95 < 500 ms | Discussed in [Scaling, availability and performance](#scaling-availability-and-performance) |
+| Concurrency explained in README and code comments | This README plus comments in [bookingService.ts](backend/src/services/bookingService.ts) |
+| Trade-offs and decisions | [Trade-offs and decisions](#trade-offs-and-decisions) |
+| Tests (bonus) | 13 backend integration tests on real Postgres, 11 frontend tests |
 
 ---
 
@@ -78,6 +99,13 @@ npm test
 
 Use `TEST_DATABASE_URL` to point the tests at a different database.
 
+Frontend tests (Vitest + React Testing Library, no database needed):
+
+```bash
+cd frontend
+npm test
+```
+
 What is covered:
 
 - 100 buyers racing for the last 20 VIP tickets: exactly 20 succeed, 80 get `409 SOLD_OUT`, and no ticket is sold twice.
@@ -87,6 +115,9 @@ What is covered:
 - An order is all-or-nothing: if one tier is short, no tier is booked.
 - Expired holds can be bought by someone else.
 - Request validation.
+- Listing individual available tickets, with paging, and that sold tickets disappear from the list.
+
+Frontend tests cover the cart total, lowering a cart quantity when fewer tickets are left, the quantity buttons and their limits, a full checkout, and that a retry after a network error reuses the same idempotency key (while a new attempt after a definite answer uses a new one).
 
 ---
 
@@ -97,6 +128,7 @@ The caller identifies itself with `X-User-Id` (auth is out of scope).
 | Method | Path                | Description                                        |
 | ------ | ------------------- | -------------------------------------------------- |
 | GET    | `/api/tiers`        | Tiers with price, capacity and tickets available   |
+| GET    | `/api/tiers/:code/tickets?limit=&offset=` | The individual tickets still for sale in a tier (paged, `limit` up to 1000) |
 | POST   | `/api/bookings`     | Book tickets. Requires `Idempotency-Key` header    |
 | GET    | `/api/bookings`     | The caller's most recent bookings                  |
 | GET    | `/api/bookings/:id` | A single booking                                   |
@@ -252,7 +284,7 @@ That allows about 52 minutes of downtime per year, so no single machine, availab
 - Per-user purchase limits per event, and rate limiting.
 - Push availability updates to the UI instead of polling.
 - Support multiple events (`event_id` on tiers) and assigned seating, which the ticket-row model already allows.
-- Frontend tests (React Testing Library) and a load test (k6) for the booking endpoint.
+- A load test (k6) for the booking endpoint to measure p95 under realistic traffic.
 
 ## Project layout
 
