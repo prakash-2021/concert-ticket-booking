@@ -146,7 +146,8 @@ code {
   grid-template-columns: 1fr auto;
   grid-template-areas:
     'header stepper'
-    'availability stepper';
+    'availability stepper'
+    'tickets tickets';
   gap: 0.6rem 1.5rem;
   align-items: center;
 }
@@ -355,4 +356,40 @@ code {
 .status--pending {
   background: var(--info-bg);
   color: var(--accent);
+}
+
+.tier-card__tickets {
+  grid-area: tickets;
+  border-top: 1px solid var(--border);
+  padding-top: 0.75rem;
+}
+
+.available-tickets__note {
+  margin: 0 0 0.5rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.available-tickets__list {
+  list-style: none;
+  margin: 0 0 0.5rem;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.chip--ticket {
+  color: var(--text);
+  border-color: var(--border);
+  background: #fafbfe;
+  font-variant-numeric: tabular-nums;
+}
+
+.cart-notice {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--error);
 }

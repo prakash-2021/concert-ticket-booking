@@ -59,3 +59,17 @@ export async function createBooking(params: {
   });
   return booking;
 }
+
+export interface AvailableTicketsPage {
+  total: number;
+  tickets: { id: number; label: string }[];
+}
+
+export function fetchAvailableTickets(
+  tierCode: string,
+  limit: number,
+  offset = 0,
+): Promise<AvailableTicketsPage> {
+  const query = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  return request<AvailableTicketsPage>(`/api/tiers/${encodeURIComponent(tierCode)}/tickets?${query}`);
+}

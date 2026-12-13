@@ -1,9 +1,11 @@
+import { cartTotalCents } from '../cart';
 import { formatPrice } from '../format';
 import type { Cart, Tier } from '../types';
 
 interface Props {
   tiers: Tier[];
   cart: Cart;
+  notice?: string | null;
   submitting: boolean;
   simulateFailure: boolean;
   onSimulateFailureChange: (value: boolean) => void;
@@ -13,6 +15,7 @@ interface Props {
 export function OrderSummary({
   tiers,
   cart,
+  notice,
   submitting,
   simulateFailure,
   onSimulateFailureChange,
@@ -21,7 +24,7 @@ export function OrderSummary({
   const lines = tiers
     .filter((tier) => (cart[tier.code] ?? 0) > 0)
     .map((tier) => ({ tier, quantity: cart[tier.code] }));
-  const totalCents = lines.reduce((sum, line) => sum + line.quantity * line.tier.priceCents, 0);
+  const totalCents = cartTotalCents(cart, tiers);
 
   return (
     <aside className="panel summary">
@@ -40,6 +43,12 @@ export function OrderSummary({
             </li>
           ))}
         </ul>
+      )}
+
+      {notice && (
+        <p className="cart-notice" role="status">
+          {notice}
+        </p>
       )}
 
       <div className="summary__total">

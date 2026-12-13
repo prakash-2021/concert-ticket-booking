@@ -1,5 +1,7 @@
+import { useState } from 'react';
 import { formatPrice } from '../format';
 import type { Tier } from '../types';
+import { AvailableTickets } from './AvailableTickets';
 
 export const MAX_PER_TIER = 10;
 
@@ -11,6 +13,8 @@ interface Props {
 }
 
 export function TierCard({ tier, quantity, onChange, disabled }: Props) {
+  const [showTickets, setShowTickets] = useState(false);
+
   const soldOut = tier.available === 0;
   const maxSelectable = Math.min(MAX_PER_TIER, tier.available);
   const percentLeft = tier.capacity === 0 ? 0 : (tier.available / tier.capacity) * 100;
@@ -27,6 +31,14 @@ export function TierCard({ tier, quantity, onChange, disabled }: Props) {
           <div className="meter__fill" style={{ width: `${percentLeft}%` }} />
         </div>
         <span>{soldOut ? 'Sold out' : `${tier.available} of ${tier.capacity} left`}</span>
+        <button
+          type="button"
+          className="button-link"
+          onClick={() => setShowTickets(!showTickets)}
+          aria-expanded={showTickets}
+        >
+          {showTickets ? 'Hide tickets' : 'View tickets'}
+        </button>
       </div>
 
       <div className="stepper" aria-label={`${tier.name} quantity`}>
@@ -38,7 +50,9 @@ export function TierCard({ tier, quantity, onChange, disabled }: Props) {
         >
           −
         </button>
-        <span className="stepper__value">{quantity}</span>
+        <span className="stepper__value" data-testid={`quantity-${tier.code}`}>
+          {quantity}
+        </span>
         <button
           type="button"
           onClick={() => onChange(quantity + 1)}
@@ -48,6 +62,12 @@ export function TierCard({ tier, quantity, onChange, disabled }: Props) {
           +
         </button>
       </div>
+
+      {showTickets && (
+        <div className="tier-card__tickets">
+          <AvailableTickets tierCode={tier.code} availableCount={tier.available} />
+        </div>
+      )}
     </article>
   );
 }

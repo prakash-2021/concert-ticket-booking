@@ -4,6 +4,9 @@ import { BookingResult, type Outcome } from './components/BookingResult';
 import { MyBookings } from './components/MyBookings';
 import { OrderSummary } from './components/OrderSummary';
 import { TierCard } from './components/TierCard';
+import { fitCartToAvailability } from './cart';
+import { concert } from './event';
+import { formatLocalEventTime } from './format';
 import { loadUserId, switchUser } from './mockUser';
 import type { Booking, Cart, Tier } from './types';
 
@@ -18,6 +21,7 @@ export function App() {
   const [submitting, setSubmitting] = useState(false);
   const [simulateFailure, setSimulateFailure] = useState(false);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
+  const [cartNotice, setCartNotice] = useState<string | null>(null);
 
   // One key per checkout attempt. If the request is lost on the network and the
   // user clicks again, the same key is sent, so they can never be charged twice.
@@ -50,8 +54,17 @@ export function App() {
     refreshBookings();
   }, [refreshBookings]);
 
+  useEffect(() => {
+    const { cart: fitted, adjusted } = fitCartToAvailability(cart, tiers);
+    if (adjusted.length > 0) {
+      setCart(fitted);
+      setCartNotice(`Fewer ${adjusted.join(' and ')} tickets are left now, so we lowered your quantity.`);
+    }
+  }, [cart, tiers]);
+
   function updateQuantity(tierCode: string, quantity: number) {
     idempotencyKey.current = null;
+    setCartNotice(null);
     setCart((current) => ({ ...current, [tierCode]: Math.max(0, quantity) }));
   }
 
@@ -109,8 +122,12 @@ export function App() {
 
       <section className="hero">
         <p className="eyebrow">Live in concert</p>
-        <h1>Midnight Echoes — World Tour</h1>
-        <p className="muted">Saturday, 20 March 2027 · Doors 7:00 PM · Prices in USD</p>
+        <h1>{concert.name}</h1>
+        <p className="muted">
+          {concert.venue} · {concert.venueTimeLabel}
+          <br />
+          Your local time: {formatLocalEventTime(concert.startsAt)} · All prices in USD
+        </p>
       </section>
 
       {outcome && <BookingResult outcome={outcome} onDismiss={() => setOutcome(null)} />}
@@ -135,6 +152,7 @@ export function App() {
         <OrderSummary
           tiers={tiers}
           cart={cart}
+          notice={cartNotice}
           submitting={submitting}
           simulateFailure={simulateFailure}
           onSimulateFailureChange={setSimulateFailure}
