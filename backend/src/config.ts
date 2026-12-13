@@ -11,7 +11,7 @@ function numberFromEnv(name: string, fallback: number): number {
 
 export const config = {
   port: numberFromEnv('PORT', 4000),
-  databaseUrl: process.env.DATABASE_URL ?? 'postgres://ticketing:ticketing@localhost:5432/ticketing',
+  databaseUrl: process.env.DATABASE_URL ?? 'postgres://ticketing:ticketing@localhost:5433/ticketing',
   dbPoolSize: numberFromEnv('DB_POOL_SIZE', 20),
   holdTtlSeconds: numberFromEnv('HOLD_TTL_SECONDS', 300),
   paymentLatencyMs: numberFromEnv('PAYMENT_LATENCY_MS', 150),

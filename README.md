@@ -31,7 +31,7 @@ The API creates the schema and seeds tickets on startup.
 
 ### Option 2: Local development
 
-Requires Node 20+ and a Postgres instance. The quickest way to get Postgres is to start only the database from compose:
+Requires Node 20+ and a Postgres instance. The quickest way to get Postgres is to start only the database from compose. It is published on host port **5433** so it does not clash with a Postgres already running on 5432:
 
 ```bash
 docker compose up -d db
@@ -60,7 +60,7 @@ All backend settings are environment variables with working defaults (see [backe
 
 | Variable               | Default                                                  | Purpose                                         |
 | ---------------------- | -------------------------------------------------------- | ----------------------------------------------- |
-| `DATABASE_URL`         | `postgres://ticketing:ticketing@localhost:5432/ticketing` | Postgres connection                             |
+| `DATABASE_URL`         | `postgres://ticketing:ticketing@localhost:5433/ticketing` | Postgres connection                             |
 | `PORT`                 | `4000`                                                   | API port                                        |
 | `HOLD_TTL_SECONDS`     | `300`                                                    | How long a reservation is held during checkout  |
 | `PAYMENT_LATENCY_MS`   | `150`                                                    | Simulated payment provider latency              |
